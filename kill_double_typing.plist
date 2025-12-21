@@ -12,9 +12,11 @@
             <string>--default-delay-duration</string>
             <string>40</string>
             <string>--delay-key</string>
-            <string>n:65</string>
+            <string>g:60</string>
             <string>--delay-key</string>
             <string>j:60</string>
+            <string>--delay-key</string>
+            <string>n:70</string>
             <string>--delay-key</string>
             <string>x:50</string>
         </array>

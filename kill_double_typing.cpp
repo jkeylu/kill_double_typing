@@ -220,6 +220,7 @@ void init_config(int argc, char* argv[]) {
 
 void print_config() {
   std::cout << "/**" << std::endl;
+  std::cout << " * " << get_current_time_string("%Y-%m-%d %H:%M:%S") << std::endl;
   std::cout << " * delay_all_keys = " << delay_all_keys << std::endl;
   std::cout << " * default_delay_duration = " << default_delay_duration / 1000 << "ms" << std::endl;
   for (const auto& pair : delay_duration_map) {

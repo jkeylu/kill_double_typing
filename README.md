@@ -17,11 +17,11 @@ g++ -std=c++11 -O2 -Wall -o kill_double_typing kill_double_typing.cpp -framework
 ```sh
 cp kill_double_typing /usr/local/bin/
 sudo chown root:wheel /usr/local/bin/kill_double_typing
-sudo cp kill_double_typing.plist /Library/LaunchAgents/
-sudo launchctl bootstrap system /Library/LaunchAgents/kill_double_typing.plist
+sudo cp kill_double_typing.plist /Library/LaunchDaemons/
+sudo launchctl bootstrap system /Library/LaunchDaemons/kill_double_typing.plist
 
 # stop the service
-# sudo launchctl bootout system /Library/LaunchAgents/kill_double_typing.plist
+# sudo launchctl bootout system /Library/LaunchDaemons/kill_double_typing.plist
 ```
 
 ## Troubleshooting
