@@ -1,479 +1,448 @@
-// alterkeys.c
-// http://osxbook.com
-//
-// You need superuser privileges to create the event tap, unless accessibility
-// is enabled. To do so, select the "Enable access for assistive devices"
-// checkbox in the Universal Access system preference pane.
-
-// modified by SF-Zhou
-// To: Kill Double Typing on MacBook
-// Complile: g++ -std=c++11 -O2 -Wall -o kill_double_typing kill_double_typing.cpp -framework ApplicationServices
-// Run: ./kill_double_typing --delay-all-keys --default-delay-duration 40 --delay-key n:65 --delay-key j:60 --delay-key x:50
-
-// Code from the article: https://sf-zhou.github.io/productivity/solve_macbook_typing_double.html
+// Based on alterkeys.c (osxbook.com) and SF-Zhou's MacBook keyboard filter.
+// https://sf-zhou.github.io/productivity/solve_macbook_typing_double.html
 // 2024-10-20 modified by jKey Lu (https://github.com/jkeylu)
 
 #include <ApplicationServices/ApplicationServices.h>
-#include <iostream>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <climits>
+#include <cstdint>
+#include <ctime>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
 #include <unordered_map>
-#include <vector>
-#include <utility>
-#include <sstream>
-#include <iomanip>
 
+// Physical key labels from RUI. For duplicate labels the CLI uses the first code.
+constexpr const char* key_names[] = {
+    /*   0 */ "a", "s", "d", "f", "h", "g", "z", "x",
+    /*   8 */ "c", "v", nullptr, "b", "q", "w", "e", "r",
+    /*  16 */ "y", "t", "1", "2", "3", "4", "6", "5",
+    /*  24 */ "=", "9", "7", "-", "8", "0", "]", "o",
+    /*  32 */ "u", "[", "i", "p", "RETURN", "l", "j", "'",
+    /*  40 */ "k", ";", "\\", ",", "/", "n", "m", ".",
+    /*  48 */ "TAB", "SPACE", "`", "DELETE", "ENTER", "ESCAPE", nullptr, nullptr,
+    /*  56 */ nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    /*  64 */ nullptr, ".", nullptr, "*", nullptr, "+", nullptr, "CLEAR",
+    /*  72 */ nullptr, nullptr, nullptr, "/", "ENTER", nullptr, "-", nullptr,
+    /*  80 */ nullptr, "=", "0", "1", "2", "3", "4", "5",
+    /*  88 */ "6", "7", nullptr, "8", "9", nullptr, nullptr, nullptr,
+    /*  96 */ "F5", "F6", "F7", "F3", "F8", "F9", nullptr, "F11",
+    /* 104 */ nullptr, "F13", nullptr, "F14", nullptr, "F10", nullptr, "F12",
+    /* 112 */ nullptr, "F15", "HELP", "HOME", "PGUP", "DELETE", "F4", "END",
+    /* 120 */ "F2", "PGDN", "F1", "LEFT", "RIGHT", "DOWN", "UP",
+};
+constexpr size_t key_count = sizeof(key_names) / sizeof(key_names[0]);
+constexpr uint64_t NS_PER_MS = 1000000;
+constexpr uint64_t NO_TIME = UINT64_MAX;
 
-typedef std::chrono::time_point<std::chrono::high_resolution_clock> TimePoint;
-typedef long long ll;
-
-TimePoint time_now();
-std::string get_current_time_string(const std::string& format);
-void init_config(int argc, char* argv[]);
-void print_config();
-
-// http://ritter.ist.psu.edu/projects/RUI/macosx/rui.c
-const char * keyStringForKeyCode(int keyCode); // get the RUI representation of the Mac keycode
-int keyCodeForKeyString(const char * keyString); // get the Mac keycode for the RUI representation
-
-int delay_all_keys = 0;
-ll default_delay_duration = 40 * 1000;
-
-std::unordered_map<CGKeyCode, ll> delay_duration_map;
-std::unordered_map<CGKeyCode, TimePoint> last_time_map;
-
-
-// This callback will be invoked every time there is a keystroke.
-CGEventRef myCGEventCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
-  // Paranoid sanity check.
-  if ((type != kCGEventKeyDown) && (type != kCGEventKeyUp)) {
-    return event;
-  }
-
-  TimePoint now = time_now();
-
-  // The incoming keycode.
-  CGKeyCode keycode = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-  if (!delay_all_keys && !delay_duration_map.count(keycode)) {
-    return event;
-  }
-
-  if (type == kCGEventKeyUp) {
-    last_time_map[keycode] = now;
-
-  } else if (last_time_map.count(keycode)) {
-    ll microseconds = std::chrono::duration_cast<std::chrono::microseconds>(now - last_time_map[keycode]).count();
-
-    ll delay_duration = default_delay_duration;
-    if (delay_duration_map.count(keycode)) {
-      delay_duration = delay_duration_map[keycode];
-    }
-
-    // ignore if time less than delay_duration
-    if (microseconds < delay_duration) {
-      std::cout << get_current_time_string("%Y-%m-%d %H:%M:%S")
-        << " - keycode: " << keycode
-        << ", char: " << keyStringForKeyCode(keycode)
-        << ", duration: " << (int) microseconds / 1000 << "ms"
-        << std::endl;
-      return NULL;
-    }
-  }
-
-  // We must return the event for it to be useful.
-  return event;
+const char* key_name(CGKeyCode key) {
+  return key < key_count && key_names[key] ? key_names[key] : "Unknown key";
 }
 
-int main(int argc, char* argv[]) {
-	init_config(argc, argv);
-  print_config();
+CGKeyCode parse_key(const std::string& name) {
+  for (CGKeyCode key = 0; key < key_count; ++key)
+    if (key_names[key] && name == key_names[key]) return key;
+  throw std::invalid_argument("Unknown key: " + name);
+}
 
-  CFMachPortRef      eventTap;
-  CGEventMask        eventMask;
-  CFRunLoopSourceRef runLoopSource;
+std::string timestamp(std::time_t time = std::time(nullptr)) {
+  std::tm local{};
+  char buffer[32]{};
+  localtime_r(&time, &local);
+  std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &local);
+  return buffer;
+}
 
-  // Create an event tap. We are interested in key presses.
-  eventMask = ((1 << kCGEventKeyDown) | (1 << kCGEventKeyUp));
-  eventTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, (CGEventTapOptions)0, eventMask, myCGEventCallback, NULL);
-  if (!eventTap) {
-      fprintf(stderr, "failed to create event tap\n");
-      exit(1);
+struct Config {
+  bool all_keys = false;
+  int diagnose_seconds = 0;
+  uint64_t default_ns = 40 * NS_PER_MS;
+  std::array<uint64_t, key_count> overrides;
+
+  Config() { overrides.fill(NO_TIME); }
+
+  uint64_t threshold(CGKeyCode key) const {
+    if (key < key_count && overrides[key] != NO_TIME) return overrides[key];
+    return all_keys ? default_ns : NO_TIME;
   }
+};
 
-  // Create a run loop source.
-  runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0);
-
-  // Add to the current run loop.
-  CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, kCFRunLoopCommonModes);
-
-  // Enable the event tap.
-  CGEventTapEnable(eventTap, true);
-
-  // Set it all running.
-  CFRunLoopRun();
-
-  // In a real program, one would have arranged for cleaning up.
-
-  exit(0);
+long long parse_integer(const std::string& value, long long min, long long max) {
+  try {
+    size_t end;
+    long long number = std::stoll(value, &end);
+    if (end == value.size() && number >= min && number <= max) return number;
+  } catch (const std::logic_error&) {
+    // stoll rejects empty, nonnumeric and out-of-range inputs.
+  }
+  throw std::invalid_argument("Invalid integer: " + value);
 }
 
-TimePoint time_now() {
-  return std::chrono::high_resolution_clock::now();
+uint64_t parse_delay(const std::string& value) {
+  auto ms = parse_integer(value, LLONG_MIN, UINT64_MAX / NS_PER_MS);
+  return ms > 0 ? static_cast<uint64_t>(ms) * NS_PER_MS : 0;
 }
 
-std::string get_current_time_string(const std::string& format) {
-    // 获取当前时间点
-    auto now = std::chrono::system_clock::now();
-
-    // 转换为time_t以便与C语言兼容
-    std::time_t now_time_t = std::chrono::system_clock::to_time_t(now);
-
-    // 转换为本地时间
-    std::tm* local_time = std::localtime(&now_time_t);
-
-    // 使用字符串流进行格式化
-    std::ostringstream ss;
-    ss << std::put_time(local_time, format.c_str());
-
-    // 返回格式化的时间字符串
-    return ss.str();
-}
-
-void init_config(int argc, char* argv[]) {
-  std::vector<std::pair<CGKeyCode, ll> > delay_key_list;
-  int print_usage = 0;
-
-  for (int i = 1; i < argc; i++) {
+Config parse_config(int argc, const char* const argv[]) {
+  Config config;
+  if (argc == 1)
+    throw std::invalid_argument(std::string("Usage: ") + argv[0] +
+        " [--delay-all-keys] [--default-delay-duration ms] [--delay-key key[:ms]] [--diagnose-seconds seconds]");
+  for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
-
     if (arg == "--delay-all-keys") {
-      delay_all_keys = 1;
-
+      config.all_keys = true;
+      continue;
+    }
+    if (arg != "--delay-key" && arg != "--default-delay-duration" && arg != "--diagnose-seconds")
+      throw std::invalid_argument("Unknown option: " + arg);
+    if (++i == argc) throw std::invalid_argument("Missing value for " + arg);
+    std::string value = argv[i];
+    if (arg == "--delay-key") {
+      auto colon = value.find(':');
+      auto key = parse_key(value.substr(0, colon));
+      config.overrides[key] = colon == std::string::npos ? 0 : parse_delay(value.substr(colon + 1));
     } else if (arg == "--default-delay-duration") {
-      if (i + 1 >= argc) {
-        std::cerr << "--default-delay-duration require a value" << std::endl;
-        exit(1);
-      }
-
-      try {
-        default_delay_duration = std::stoll(argv[i + 1]) * 1000;
-      } catch (const std::invalid_argument& e) {
-        std::cerr << "Invalid argument: \"" << arg << " " << argv[i + 1] << "\"" << std::endl;
-        exit(1);
-      } catch (const std::out_of_range& e) {
-        std::cerr << "Out of range: \"" << arg << " " << argv[i + 1] << "\"" << std::endl;
-        exit(1);
-      }
-
-      i++;
-
-    } else if (arg == "--delay-key") {
-      if (i + 1 >= argc) {
-        std::cerr << "--delay-key require a value" << std::endl;
-        exit(1);
-      }
-
-      std::string val = argv[i + 1];
-
-      size_t pos = val.find(':');
-      if (pos == std::string::npos) {
-        delay_key_list.push_back(std::make_pair(keyCodeForKeyString(val.c_str()), -1));
-      } else {
-        std::string key = val.substr(0, pos);
-        ll delay_duration = 0;
-        try {
-          delay_duration = std::stoll(val.substr(pos + 1));
-        } catch (const std::invalid_argument& e) {
-          std::cerr << "Invalid argument: \"" << arg << " " << val << "\"" << std::endl;
-          exit(1);
-        } catch (const std::out_of_range& e) {
-          std::cerr << "Out of range \"" << arg << " " << val << "\"" << std::endl;
-          exit(1);
-        }
-        delay_key_list.push_back(std::make_pair(keyCodeForKeyString(key.c_str()), delay_duration));
-      }
-
-      i += 1;
-
+      config.default_ns = parse_delay(value);
     } else {
-      std::cerr << "Invalid argument: \"" << arg << "\"" << std::endl;
-      print_usage = 1;
-      break;
+      config.diagnose_seconds = static_cast<int>(parse_integer(value, 1, INT_MAX));
     }
   }
-
-  if (argc == 1 || print_usage) {
-    std::cerr << "Usage example: " << argv[0] << " --delay-all-keys --default-delay-duration 40 --delay-key n:65 --delay-key j:60 --delay-key x:50" << std::endl;
-	std::cerr << "Read code: https://github.com/jkeylu/kill_double_typing" << std::endl;
-    exit(1);
-  }
-
-  for (const auto& item : delay_key_list) {
-    ll delay_duration = item.second;
-    if (delay_duration <= 0) {
-      delay_duration = default_delay_duration;
-    } else {
-      delay_duration = delay_duration * 1000;
-    }
-    delay_duration_map[item.first] = delay_duration;
-  }
+  // Bare keys and nonpositive per-key delays inherit the final default.
+  for (auto& ns : config.overrides)
+    if (ns == 0) ns = config.default_ns;
+  return config;
 }
 
-void print_config() {
-  std::cout << "/**" << std::endl;
-  std::cout << " * " << get_current_time_string("%Y-%m-%d %H:%M:%S") << std::endl;
-  std::cout << " * delay_all_keys = " << delay_all_keys << std::endl;
-  std::cout << " * default_delay_duration = " << default_delay_duration / 1000 << "ms" << std::endl;
-  for (const auto& pair : delay_duration_map) {
-    std::cout << " * delay_key = " << keyStringForKeyCode(pair.first) << ":" << pair.second / 1000 << "ms" << std::endl;
-  }
+void print_config(const Config& config) {
+  std::cout << "/**\n * " << timestamp()
+            << "\n * delay_all_keys = " << config.all_keys
+            << "\n * default_delay_duration = " << config.default_ns / NS_PER_MS << "ms"
+            << "\n * diagnose_seconds = " << config.diagnose_seconds << '\n';
+  for (CGKeyCode key = 0; key < key_count; ++key)
+    if (config.overrides[key] != NO_TIME)
+      std::cout << " * delay_key = " << key_name(key) << ':' << config.overrides[key] / NS_PER_MS << "ms\n";
   std::cout << " */" << std::endl;
 }
 
-const char * keyStringForKeyCode(int keyCode) {
-	// Proper key detection seems to want a switch statement, unfortunately
-	switch (keyCode) {
-		case 0: return("a");
-		case 1: return("s");
-		case 2: return("d");
-		case 3: return("f");
-		case 4: return("h");
-		case 5: return("g");
-		case 6: return("z");
-		case 7: return("x");
-		case 8: return("c");
-		case 9: return("v");
-		// what is 10?
-		case 11: return("b");
-		case 12: return("q");
-		case 13: return("w");
-		case 14: return("e");
-		case 15: return("r");
-		case 16: return("y");
-		case 17: return("t");
-		case 18: return("1");
-		case 19: return("2");
-		case 20: return("3");
-		case 21: return("4");
-		case 22: return("6");
-		case 23: return("5");
-		case 24: return("=");
-		case 25: return("9");
-		case 26: return("7");
-		case 27: return("-");
-		case 28: return("8");
-		case 29: return("0");
-		case 30: return("]");
-		case 31: return("o");
-		case 32: return("u");
-		case 33: return("[");
-		case 34: return("i");
-		case 35: return("p");
-		case 36: return("RETURN");
-		case 37: return("l");
-		case 38: return("j");
-		case 39: return("'");
-		case 40: return("k");
-		case 41: return(";");
-		case 42: return("\\");
-		case 43: return(",");
-		case 44: return("/");
-		case 45: return("n");
-		case 46: return("m");
-		case 47: return(".");
-		case 48: return("TAB");
-		case 49: return("SPACE");
-		case 50: return("`");
-		case 51: return("DELETE");
-		case 52: return("ENTER");
-		case 53: return("ESCAPE");
+enum class Phase { Unknown, Released, Allowed, Suppressed };
+enum class Reason {
+  Press, ReleaseBounce, PressBounce, Repeat, RepeatPromoted,
+  Release, SuppressedRelease, UntrackedRelease, DuplicateRelease
+};
+const char* reason_name(Reason reason) {
+  static const char* names[] = {
+    "press", "release_bounce", "press_bounce", "autorepeat", "autorepeat_promoted_to_down",
+    "release", "suppressed_press_release", "untracked_release", "duplicate_release"
+  };
+  return names[static_cast<unsigned>(reason)];
+}
+struct KeyEvent {
+  CGKeyCode key;
+  bool down;
+  uint64_t time;
+  bool repeat;
+};
+struct Decision {
+  bool allow = true;
+  bool promote = false;
+  bool clock_reset = false;
+  Reason reason = Reason::Press;
+  uint64_t since_event = NO_TIME, since_down = NO_TIME, since_up = NO_TIME;
+};
+class Debouncer {
+ public:
+  Decision process(const KeyEvent& event, uint64_t threshold) {
+    State& state = states_[event.key];
+    Decision result;
+    if (state.event != NO_TIME && event.time < state.event) {
+      state = State();
+      result.clock_reset = true;
+    }
+    result.since_event = gap(event.time, state.event);
+    result.since_down = gap(event.time, state.down);
+    result.since_up = gap(event.time, state.up);
+    if (!event.down) {
+      // Unknown releases pass to clear a key held before startup or a reset.
+      result.allow = state.phase == Phase::Allowed || state.phase == Phase::Unknown;
+      result.reason = state.phase == Phase::Allowed ? Reason::Release
+          : state.phase == Phase::Suppressed ? Reason::SuppressedRelease
+          : state.phase == Phase::Unknown ? Reason::UntrackedRelease : Reason::DuplicateRelease;
+      state.phase = Phase::Released;
+      state.up = event.time;
+    } else {
+      if (event.repeat) {
+        result.promote = state.phase != Phase::Allowed;
+        result.reason = result.promote ? Reason::RepeatPromoted : Reason::Repeat;
+        state.phase = Phase::Allowed;
+      } else if ((state.phase == Phase::Allowed || state.phase == Phase::Suppressed)
+                 && result.since_down < threshold) {
+        result.allow = false;
+        result.reason = Reason::PressBounce;
+        // Preserve Allowed: an extra down must not swallow the real release.
+      } else if (result.since_up < threshold) {
+        result.allow = false;
+        result.reason = Reason::ReleaseBounce;
+        state.phase = Phase::Suppressed;
+      } else {
+        state.phase = Phase::Allowed;
+      }
+      // Rolling window, including dropped downs, prevents long bursts leaking.
+      state.down = event.time;
+    }
+    state.event = event.time;
+    return result;
+  }
+  void reset() { states_.clear(); }
 
-		// some more missing codes abound, reserved I presume, but it would
-		// have been helpful for Apple to have a document with them all listed
+ private:
+  struct State {
+    Phase phase = Phase::Unknown;
+    uint64_t event = NO_TIME, down = NO_TIME, up = NO_TIME;
+  };
+  static uint64_t gap(uint64_t now, uint64_t before) {
+    return before == NO_TIME ? NO_TIME : now - before;
+  }
+  std::unordered_map<CGKeyCode, State> states_;
+};
 
-		case 65: return(".");
+enum class LogKind { Key, Recovered, RecoveryFailed, DisabledByUser };
+struct LogRecord {
+  LogKind kind = LogKind::Key;
+  KeyEvent event{};
+  Decision decision;
+  uint64_t threshold = 0;
+  bool diagnostic = false;
+};
 
-		case 67: return("*");
+// One event-loop producer, one logging consumer. Exactly 4096 usable slots;
+// a full queue drops logs, never waits for slow disk/terminal output.
+class LogQueue {
+ public:
+  bool push(const LogRecord& record) {
+    size_t write = write_.load(std::memory_order_relaxed);
+    size_t next = (write + 1) % records_.size();
+    if (next == read_.load(std::memory_order_acquire)) return false;
+    records_[write] = record;
+    write_.store(next, std::memory_order_release);
+    return true;
+  }
+  bool pop(LogRecord& record) {
+    size_t read = read_.load(std::memory_order_relaxed);
+    if (read == write_.load(std::memory_order_acquire)) return false;
+    record = records_[read];
+    read_.store((read + 1) % records_.size(), std::memory_order_release);
+    return true;
+  }
+ private:
+  std::array<LogRecord, 4097> records_;
+  alignas(64) std::atomic<size_t> write_{0};
+  alignas(64) std::atomic<size_t> read_{0};
+};
 
-		case 69: return("+");
+class AsyncLogger {
+ public:
+  using Clock = std::chrono::steady_clock;
+  explicit AsyncLogger(std::ostream& output, int seconds,
+                       std::chrono::milliseconds summary_interval = std::chrono::minutes(1))
+      : output_(output), seconds_(seconds), deadline_(Clock::now() + std::chrono::seconds(seconds)),
+        summary_interval_(summary_interval), worker_(&AsyncLogger::run, this) {}
+  ~AsyncLogger() { stop(); }
+  void stop() {
+    stopping_.store(true, std::memory_order_release);
+    if (worker_.joinable()) worker_.join();
+  }
+  bool diagnosing(Clock::time_point now) const { return seconds_ > 0 && now < deadline_; }
+  void key(const KeyEvent& event, const Decision& decision, uint64_t threshold) {
+    bool diagnostic = seconds_ > 0 && diagnosing(Clock::now());
+    if (!diagnostic && decision.allow && !decision.clock_reset) return;
+    LogRecord record;
+    record.event = event;
+    record.decision = decision;
+    record.threshold = threshold;
+    record.diagnostic = diagnostic;
+    submit(record);
+  }
+  void lifecycle(LogKind kind) {
+    LogRecord record;
+    record.kind = kind;
+    submit(record);
+  }
+  uint64_t dropped_records() const { return dropped_.load(std::memory_order_relaxed); }
+  uint64_t dropped_diagnostics() const { return dropped_diagnostic_.load(std::memory_order_relaxed); }
 
-		case 71: return("CLEAR");
+ private:
+  struct Counts { uint64_t down = 0, up = 0; };
+  void submit(const LogRecord& record) {
+    if (!queue_.push(record)) {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+      if (record.diagnostic) dropped_diagnostic_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  void prefix() { output_ << timestamp() << " - "; }
+  void interval(const char* name, uint64_t value) {
+    output_ << ' ' << name << '=';
+    if (value == NO_TIME) output_ << "none";
+    else output_ << value;
+  }
+  void consume(const LogRecord& record) {
+    if (record.kind != LogKind::Key) {
+      prefix();
+      if (record.kind == LogKind::DisabledByUser)
+        output_ << "tap_disabled_by_user auto_reenable=0 state_reset=1\n";
+      else
+        output_ << "tap_timeout recovered=" << (record.kind == LogKind::Recovered) << " state_reset=1\n";
+      return;
+    }
+    if (!record.decision.allow) {
+      Counts& count = counts_[record.event.key];
+      if (record.event.down) ++count.down;
+      else ++count.up;
+    }
+    if (!record.diagnostic && !record.decision.clock_reset) return;
+    prefix();
+    output_ << (record.diagnostic ? "diagnostic" : "clock_reset")
+            << " keycode=" << record.event.key << " type=" << (record.event.down ? "down" : "up")
+            << " event_ns=" << record.event.time << " autorepeat=" << record.event.repeat
+            << " action=" << (record.decision.promote ? "promote_down" : record.decision.allow ? "pass" : "drop")
+            << " reason=" << reason_name(record.decision.reason)
+            << " threshold_ns=" << record.threshold << " clock_reset=" << record.decision.clock_reset;
+    interval("since_event_ns", record.decision.since_event);
+    interval("since_down_ns", record.decision.since_down);
+    interval("since_up_ns", record.decision.since_up);
+    output_ << '\n';
+  }
+  void summary() {
+    const std::time_t until = std::time(nullptr);
+    const auto start_time = timestamp(summary_since_);
+    const auto end_time = timestamp(until);
+    for (const auto& entry : counts_) {
+      output_ << end_time
+              << " - summary since=\"" << start_time
+              << "\" keycode=" << entry.first << " char=" << key_name(entry.first)
+              << " blocked_down=" << entry.second.down
+              << " blocked_up=" << entry.second.up << '\n';
+    }
+    counts_.clear();
+    summary_since_ = until; // Advance even when this interval had no blocked keys.
+  }
+  void run() {
+    if (seconds_ > 0) {
+      prefix();
+      output_ << "diagnostic_started duration_seconds=" << seconds_ << '\n';
+    }
+    auto next_summary = Clock::now() + summary_interval_;
+    bool diagnostic_ended = seconds_ == 0;
+    uint64_t reported_drops = 0, reported_diagnostic_drops = 0;
+    for (;;) {
+      // The producer stops before stop(). Read this before draining so all
+      // records published by the producer are included in the final drain.
+      bool stopping = stopping_.load(std::memory_order_acquire);
+      LogRecord record;
+      for (size_t i = 0; i < 4096 && queue_.pop(record); ++i) consume(record);
+      auto now = Clock::now();
+      if (!diagnostic_ended && !diagnosing(now)) {
+        prefix();
+        output_ << "diagnostic_ended filtering_continues=1\n";
+        diagnostic_ended = true;
+      }
+      if (now >= next_summary || stopping) {
+        summary();
+        next_summary = now + summary_interval_;
+      }
+      uint64_t drops = dropped_records(), diagnostic_drops = dropped_diagnostics();
+      if (drops != reported_drops || diagnostic_drops != reported_diagnostic_drops) {
+        prefix();
+        output_ << "log_queue_overflow total_dropped=" << drops
+                << " diagnostic_dropped=" << diagnostic_drops << " summaries_may_be_incomplete=1\n";
+        reported_drops = drops;
+        reported_diagnostic_drops = diagnostic_drops;
+      }
+      output_.flush();
+      if (stopping) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
 
-		case 75: return("/");
-		case 76: return("ENTER");   // numberpad on full kbd
+  std::ostream& output_;
+  int seconds_;
+  Clock::time_point deadline_;
+  std::chrono::milliseconds summary_interval_;
+  LogQueue queue_;
+  std::atomic<uint64_t> dropped_{0}, dropped_diagnostic_{0};
+  std::atomic<bool> stopping_{false};
+  std::unordered_map<CGKeyCode, Counts> counts_;  // Only touched by the worker.
+  std::time_t summary_since_ = std::time(nullptr); // Shared interval for all keys; worker only.
+  std::thread worker_;  // All worker-accessed fields must precede this member.
+};
 
-		case 78: return("-");
+struct Runtime {
+  Config config;
+  CFMachPortRef tap = nullptr;
+  Debouncer filter;
+  AsyncLogger* logger = nullptr;
+};
 
-		case 81: return("=");
-		case 82: return("0");
-		case 83: return("1");
-		case 84: return("2");
-		case 85: return("3");
-		case 86: return("4");
-		case 87: return("5");
-		case 88: return("6");
-		case 89: return("7");
-
-		case 91: return("8");
-		case 92: return("9");
-
-		case 96: return("F5");
-		case 97: return("F6");
-		case 98: return("F7");
-		case 99: return("F3");
-		case 100: return("F8");
-		case 101: return("F9");
-
-		case 103: return("F11");
-
-		case 105: return("F13");
-
-		case 107: return("F14");
-
-		case 109: return("F10");
-
-		case 111: return("F12");
-
-		case 113: return("F15");
-		case 114: return("HELP");
-		case 115: return("HOME");
-		case 116: return("PGUP");
-		case 117: return("DELETE");  // full keyboard right side numberpad
-		case 118: return("F4");
-		case 119: return("END");
-		case 120: return("F2");
-		case 121: return("PGDN");
-		case 122: return("F1");
-		case 123: return("LEFT");
-		case 124: return("RIGHT");
-		case 125: return("DOWN");
-		case 126: return("UP");
-
-		default:
-			// Unknown key, bail and note that RUI needs improvement
-			// fprintf(stderr, "%ld\tKey\t%c (DEBUG: %d)\n", currenttime, keyCode);
-			// exit(EXIT_FAILURE);
-      return("Unknown key");
-	}
+// This callback will be invoked every time there is a keystroke.
+CGEventRef myCGEventCallback(CGEventTapProxy, CGEventType type, CGEventRef event, void *refcon) {
+  Runtime& runtime = *static_cast<Runtime*>(refcon);
+  if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+    runtime.filter.reset();
+    LogKind kind = LogKind::DisabledByUser;
+    if (type == kCGEventTapDisabledByTimeout) {
+      CGEventTapEnable(runtime.tap, true);
+      kind = CGEventTapIsEnabled(runtime.tap) ? LogKind::Recovered : LogKind::RecoveryFailed;
+    }
+    runtime.logger->lifecycle(kind);
+    return event;
+  }
+  if (type != kCGEventKeyDown && type != kCGEventKeyUp) return event;
+  CGKeyCode keycode = static_cast<CGKeyCode>(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
+  uint64_t threshold = runtime.config.threshold(keycode);
+  if (threshold == NO_TIME) return event;
+  KeyEvent key{keycode, type == kCGEventKeyDown, CGEventGetTimestamp(event),
+              CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0};
+  Decision decision = runtime.filter.process(key, threshold);
+  if (decision.promote) CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, 0);
+  runtime.logger->key(key, decision, threshold);
+  return decision.allow ? event : nullptr;
 }
 
-int keyCodeForKeyString(const char * keyString) {
-	if (strcmp(keyString, "a") == 0) return 0;
-	if (strcmp(keyString, "s") == 0) return 1;
-	if (strcmp(keyString, "d") == 0) return 2;
-	if (strcmp(keyString, "f") == 0) return 3;
-	if (strcmp(keyString, "h") == 0) return 4;
-	if (strcmp(keyString, "g") == 0) return 5;
-	if (strcmp(keyString, "z") == 0) return 6;
-	if (strcmp(keyString, "x") == 0) return 7;
-	if (strcmp(keyString, "c") == 0) return 8;
-	if (strcmp(keyString, "v") == 0) return 9;
-	// what is 10?
-	if (strcmp(keyString, "b") == 0) return 11;
-	if (strcmp(keyString, "q") == 0) return 12;
-	if (strcmp(keyString, "w") == 0) return 13;
-	if (strcmp(keyString, "e") == 0) return 14;
-	if (strcmp(keyString, "r") == 0) return 15;
-	if (strcmp(keyString, "y") == 0) return 16;
-	if (strcmp(keyString, "t") == 0) return 17;
-	if (strcmp(keyString, "1") == 0) return 18;
-	if (strcmp(keyString, "2") == 0) return 19;
-	if (strcmp(keyString, "3") == 0) return 20;
-	if (strcmp(keyString, "4") == 0) return 21;
-	if (strcmp(keyString, "6") == 0) return 22;
-	if (strcmp(keyString, "5") == 0) return 23;
-	if (strcmp(keyString, "=") == 0) return 24;
-	if (strcmp(keyString, "9") == 0) return 25;
-	if (strcmp(keyString, "7") == 0) return 26;
-	if (strcmp(keyString, "-") == 0) return 27;
-	if (strcmp(keyString, "8") == 0) return 28;
-	if (strcmp(keyString, "0") == 0) return 29;
-	if (strcmp(keyString, "]") == 0) return 30;
-	if (strcmp(keyString, "o") == 0) return 31;
-	if (strcmp(keyString, "u") == 0) return 32;
-	if (strcmp(keyString, "[") == 0) return 33;
-	if (strcmp(keyString, "i") == 0) return 34;
-	if (strcmp(keyString, "p") == 0) return 35;
-	if (strcmp(keyString, "RETURN") == 0) return 36;
-	if (strcmp(keyString, "l") == 0) return 37;
-	if (strcmp(keyString, "j") == 0) return 38;
-	if (strcmp(keyString, "'") == 0) return 39;
-	if (strcmp(keyString, "k") == 0) return 40;
-	if (strcmp(keyString, ";") == 0) return 41;
-	if (strcmp(keyString, "\\") == 0) return 42;
-	if (strcmp(keyString, ",") == 0) return 43;
-	if (strcmp(keyString, "/") == 0) return 44;
-	if (strcmp(keyString, "n") == 0) return 45;
-	if (strcmp(keyString, "m") == 0) return 46;
-	if (strcmp(keyString, ".") == 0) return 47;
-	if (strcmp(keyString, "TAB") == 0) return 48;
-	if (strcmp(keyString, "SPACE") == 0) return 49;
-	if (strcmp(keyString, "`") == 0) return 50;
-	if (strcmp(keyString, "DELETE") == 0) return 51;
-	if (strcmp(keyString, "ENTER") == 0) return 52;
-	if (strcmp(keyString, "ESCAPE") == 0) return 53;
-
-	// some more missing codes abound, reserved I presume, but it would
-	// have been helpful for Apple to have a document with them all listed
-
-	if (strcmp(keyString, ".") == 0) return 65;
-
-	if (strcmp(keyString, "*") == 0) return 67;
-
-	if (strcmp(keyString, "+") == 0) return 69;
-
-	if (strcmp(keyString, "CLEAR") == 0) return 71;
-
-	if (strcmp(keyString, "/") == 0) return 75;
-	if (strcmp(keyString, "ENTER") == 0) return 76;  // numberpad on full kbd
-
-	if (strcmp(keyString, "=") == 0) return 78;
-
-	if (strcmp(keyString, "=") == 0) return 81;
-	if (strcmp(keyString, "0") == 0) return 82;
-	if (strcmp(keyString, "1") == 0) return 83;
-	if (strcmp(keyString, "2") == 0) return 84;
-	if (strcmp(keyString, "3") == 0) return 85;
-	if (strcmp(keyString, "4") == 0) return 86;
-	if (strcmp(keyString, "5") == 0) return 87;
-	if (strcmp(keyString, "6") == 0) return 88;
-	if (strcmp(keyString, "7") == 0) return 89;
-
-	if (strcmp(keyString, "8") == 0) return 91;
-	if (strcmp(keyString, "9") == 0) return 92;
-
-	if (strcmp(keyString, "F5") == 0) return 96;
-	if (strcmp(keyString, "F6") == 0) return 97;
-	if (strcmp(keyString, "F7") == 0) return 98;
-	if (strcmp(keyString, "F3") == 0) return 99;
-	if (strcmp(keyString, "F8") == 0) return 100;
-	if (strcmp(keyString, "F9") == 0) return 101;
-
-	if (strcmp(keyString, "F11") == 0) return 103;
-
-	if (strcmp(keyString, "F13") == 0) return 105;
-
-	if (strcmp(keyString, "F14") == 0) return 107;
-
-	if (strcmp(keyString, "F10") == 0) return 109;
-
-	if (strcmp(keyString, "F12") == 0) return 111;
-
-	if (strcmp(keyString, "F15") == 0) return 113;
-	if (strcmp(keyString, "HELP") == 0) return 114;
-	if (strcmp(keyString, "HOME") == 0) return 115;
-	if (strcmp(keyString, "PGUP") == 0) return 116;
-	if (strcmp(keyString, "DELETE") == 0) return 117;
-	if (strcmp(keyString, "F4") == 0) return 118;
-	if (strcmp(keyString, "END") == 0) return 119;
-	if (strcmp(keyString, "F2") == 0) return 120;
-	if (strcmp(keyString, "PGDN") == 0) return 121;
-	if (strcmp(keyString, "F1") == 0) return 122;
-	if (strcmp(keyString, "LEFT") == 0) return 123;
-	if (strcmp(keyString, "RIGHT") == 0) return 124;
-	if (strcmp(keyString, "DOWN") == 0) return 125;
-	if (strcmp(keyString, "UP") == 0) return 126;
-
-	// fprintf(stderr, "keyString %s Not Found. Aborting...\n", keyString);
-	// exit(EXIT_FAILURE);
-  return -1;
+#ifndef KILL_DOUBLE_TYPING_TEST
+int main(int argc, char* argv[]) {
+  Runtime runtime;
+  try {
+    runtime.config = parse_config(argc, argv);
+  } catch (const std::invalid_argument& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+  print_config(runtime.config);
+  CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+  runtime.tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+      kCGEventTapOptionDefault, mask, myCGEventCallback, &runtime);
+  if (!runtime.tap) {
+    std::cerr << "failed to create event tap\n";
+    return 1;
+  }
+  CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, runtime.tap, 0);
+  if (!source) {
+    std::cerr << "failed to create event tap run loop source\n";
+    CFRelease(runtime.tap);
+    return 1;
+  }
+  AsyncLogger logger(std::cout, runtime.config.diagnose_seconds);
+  runtime.logger = &logger;
+  CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+  CGEventTapEnable(runtime.tap, true);
+  CFRunLoopRun();
+  CGEventTapEnable(runtime.tap, false);
+  CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+  CFRelease(source);
+  CFRelease(runtime.tap);
+  return 0;
 }
+#endif
