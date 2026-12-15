@@ -66,9 +66,9 @@ static void test_bounce() {
   CHECK(event(filter, false, 50).allow);
   CHECK(!event(filter, true, 55).allow);
   CHECK(!event(filter, false, 60).allow);
-  CHECK(!event(filter, true, 85).allow); // Rolling release window.
-  CHECK(!event(filter, false, 90).allow);
-  CHECK(event(filter, true, 130).allow);
+  CHECK(!event(filter, true, 95).allow); // 45 ms since valid up, 35 since suppressed up.
+  CHECK(!event(filter, false, 100).allow);
+  CHECK(event(filter, true, 140).allow);
   CHECK(event(filter, false, 150).allow);
 
   filter.reset();
@@ -84,6 +84,42 @@ static void test_bounce() {
   CHECK(!event(filter, true, 55).allow);
   CHECK(event(filter, true, 100).allow);
   CHECK(event(filter, false, 110).allow);
+}
+
+static void test_rapid_typing() {
+  Debouncer filter;
+  for (uint64_t t = 0; t < 4 * 160; t += 160) {
+    auto down = event(filter, true, t, false, 45, 80);
+    CHECK(down.allow && down.reason == (t ? Reason::StableRepress : Reason::Press));
+    CHECK(event(filter, false, t + 90, false, 45, 80).allow);
+  }
+  // Only stable holds shorten the quiet period. Short bounces keep rolling.
+  for (uint64_t hold : {79u, 80u}) {
+    for (uint64_t gap : {59u, 60u, 79u, 80u}) {
+      filter.reset();
+      CHECK(event(filter, true, 0, false, 45, 80).allow);
+      CHECK(event(filter, false, hold, false, 45, 80).allow);
+      bool expected = gap >= (hold >= 80 ? 60 : 80);
+      CHECK(event(filter, true, hold + gap, false, 45, 80).allow == expected);
+      CHECK(event(filter, false, hold + gap + 5, false, 45, 80).allow == expected);
+      CHECK(!event(filter, true, hold + gap + 75, false, 45, 80).allow);
+    }
+  }
+  filter.reset();
+  CHECK(event(filter, false, 0, false, 45, 80).allow);
+  CHECK(!event(filter, true, 70, false, 45, 80).allow); // No known hold.
+  CHECK(!event(filter, false, 160, false, 45, 80).allow);
+  CHECK(event(filter, true, 230, false, 45, 80).allow); // A long dropped press also counts.
+  CHECK(event(filter, true, 320, true, 45, 80).allow);
+  CHECK(event(filter, false, 330, false, 45, 80).allow);
+  CHECK(!event(filter, true, 400, false, 45, 80).allow); // Only 10 ms since last repeat at release.
+
+  filter.reset();
+  CHECK(event(filter, true, 0, false, 0, 50).allow);
+  CHECK(event(filter, false, 100, false, 0, 50).allow);
+  CHECK(!event(filter, true, 139, false, 0, 50).allow); // 40 ms floor.
+  CHECK(!event(filter, false, 200, false, 0, 50).allow);
+  CHECK(event(filter, true, 240, false, 0, 50).allow);
 }
 
 static void test_repeat_and_boundaries() {
@@ -102,7 +138,7 @@ static void test_repeat_and_boundaries() {
   filter.reset();
   CHECK(event(filter, true, 700, true).promote); // Already held at startup.
 
-  for (uint64_t threshold : {40, 60, 80}) {
+  for (uint64_t threshold : {40u, 60u, 80u}) {
     for (uint64_t gap : {threshold - 1, threshold, threshold + 1}) {
       filter.reset();
       CHECK(event(filter, true, 0, false, 45, threshold).allow);
@@ -140,6 +176,15 @@ static void test_reset_and_timestamps() {
   CHECK(event(filter, true, 1000).allow);
   CHECK(event(filter, false, 1050).allow);
   CHECK(event(filter, true, 1150).allow);
+
+  // Both the last array slot and unmapped keycodes keep independent state.
+  const CGKeyCode keys[] = {key_count - 1, key_count, UINT16_MAX};
+  for (CGKeyCode key : keys) {
+    CHECK(event(filter, true, 0, false, key).allow);
+    CHECK(!event(filter, true, 1, false, key).allow);
+  }
+  filter.reset();
+  for (CGKeyCode key : keys) CHECK(event(filter, true, 2, false, key).allow);
 }
 
 static bool callback(Runtime& runtime, FakeEvent& event, bool down) {
@@ -181,10 +226,6 @@ static void test_callback_and_recovery() {
   int calls_before = enable_calls;
   myCGEventCallback(nullptr, kCGEventTapDisabledByUserInput, nullptr, &runtime);
   CHECK(enable_calls == calls_before);
-  enable_succeeds = false;
-  myCGEventCallback(nullptr, kCGEventTapDisabledByTimeout, nullptr, &runtime);
-  CHECK(!tap_enabled);
-  enable_succeeds = true;
 
   runtime.config.all_keys = false;
   runtime.config.overrides[45] = 80 * NS_PER_MS;
@@ -201,10 +242,62 @@ static void test_callback_and_recovery() {
   CHECK(!callback(runtime, key, false));
   logger.stop();
   CHECK(output.str().find("tap_timeout recovered=1") != std::string::npos);
-  CHECK(output.str().find("tap_timeout recovered=0") != std::string::npos);
   CHECK(output.str().find("tap_disabled_by_user auto_reenable=0") != std::string::npos);
   CHECK(output.str().find("action=promote_down") != std::string::npos);
   CHECK(output.str().find("action=drop reason=release_bounce") != std::string::npos);
+}
+
+static void test_recovery_timer() {
+  std::ostringstream output;
+  AsyncLogger logger(output, 0);
+  Runtime runtime;
+  runtime.logger = &logger;
+  auto timeout = [&] {
+    myCGEventCallback(nullptr, kCGEventTapDisabledByTimeout, nullptr, &runtime);
+  };
+  // Exercise real run-loop timers without waiting through the backoff.
+  auto fire = [&](unsigned delay) {
+    CHECK(runtime.retry && !runtime.failed);
+    auto left = CFRunLoopTimerGetNextFireDate(runtime.retry) - CFAbsoluteTimeGetCurrent();
+    CHECK(left > delay - 0.5 && left <= delay + 0.01);
+    int before = enable_calls;
+    CFRunLoopTimerSetNextFireDate(runtime.retry, CFAbsoluteTimeGetCurrent());
+    auto status = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+    CHECK(enable_calls == before + 1);
+    return status;
+  };
+
+  enable_succeeds = false;
+  timeout();
+  CHECK(!tap_enabled && runtime.retry);
+  int calls = enable_calls;
+  timeout();
+  CHECK(enable_calls == calls); // No duplicate timer or immediate retry.
+  fire(1);
+  enable_succeeds = true;
+  fire(2);
+  CHECK(tap_enabled && !runtime.retry && !runtime.failed);
+
+  enable_succeeds = false;
+  timeout();
+  CHECK(runtime.retry && runtime.retries == 1);
+  auto pending = runtime.retry;
+  CFRetain(pending);
+  calls = enable_calls;
+  myCGEventCallback(nullptr, kCGEventTapDisabledByUserInput, nullptr, &runtime);
+  CHECK(!runtime.retry && !CFRunLoopTimerIsValid(pending) && calls == enable_calls);
+  CFRelease(pending);
+
+  timeout();
+  fire(1);
+  fire(2);
+  CHECK(fire(4) == kCFRunLoopRunStopped);
+  CHECK(runtime.failed && !runtime.retry && !tap_enabled);
+  enable_succeeds = true;
+  logger.stop();
+  CHECK(output.str().find("tap_timeout recovered=0 state_reset=1 retry_seconds=1") != std::string::npos);
+  CHECK(output.str().find("tap_timeout recovered=1") != std::string::npos);
+  CHECK(output.str().find("exiting=1") != std::string::npos);
 }
 
 static void test_queue() {
@@ -298,23 +391,65 @@ static void test_blocked_output() {
   CHECK(buffer.str().find("blocked_down=4095 blocked_up=0") != std::string::npos);
 }
 
+// Observe flushed output without reading the worker's stream concurrently.
+class ObservedOutput : public std::stringbuf {
+ public:
+  bool wait_for(const std::string& text, int timeout_ms = 3000) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+      return flushes_ && flushed_.find(text) != std::string::npos;
+    });
+  }
+ protected:
+  int sync() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    flushed_ = str();
+    ++flushes_;
+    cv_.notify_all();
+    return 0;
+  }
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  unsigned flushes_ = 0;
+  std::string flushed_;
+};
+
+static void test_logger_wakeup() {
+  ObservedOutput buffer;
+  std::ostream output(&buffer);
+  {
+    AsyncLogger logger(output, 0);
+    CHECK(!buffer.wait_for("", 250)); // No periodic flush while idle.
+    logger.lifecycle(LogKind::Recovered);
+    CHECK(buffer.wait_for("tap_timeout recovered=1"));
+    logger.lifecycle(LogKind::DisabledByUser);
+    CHECK(buffer.wait_for("tap_disabled_by_user"));
+  }
+  AsyncLogger logger(output, 0, std::chrono::milliseconds(50));
+  Debouncer filter;
+  event(filter, true, 0);
+  logger.key({0, true, NS_PER_MS, false}, event(filter, true, 1), 40 * NS_PER_MS);
+  CHECK(buffer.wait_for("char=a blocked_down=1")); // Summary fires without further submissions.
+}
+
 static void test_diagnostic_expiry() {
-  std::ostringstream output;
-  AsyncLogger logger(output, 1, std::chrono::milliseconds(50));
+  ObservedOutput buffer;
+  std::ostream output(&buffer);
+  AsyncLogger logger(output, 1);
   CHECK(logger.diagnosing(AsyncLogger::Clock::now()));
   CHECK(!logger.diagnosing(AsyncLogger::Clock::now() + std::chrono::seconds(2)));
   Debouncer filter;
   KeyEvent key{1, true, 0, false};
   logger.key(key, filter.process(key, 40000000), 40000000);
-  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  CHECK(buffer.wait_for("diagnostic_ended filtering_continues=1"));
   CHECK(!logger.diagnosing(AsyncLogger::Clock::now()));
   key.time = 1000000;
   auto decision = filter.process(key, 40000000);
   CHECK(!decision.allow); // Filtering remains active after diagnostics end.
   logger.key(key, decision, 40000000);
   logger.stop();
-  std::string text = output.str();
-  CHECK(text.find("diagnostic_ended filtering_continues=1") != std::string::npos);
+  std::string text = buffer.str();
   CHECK(text.find("diagnostic keycode=1 type=down event_ns=0") != std::string::npos);
   CHECK(text.find("event_ns=1000000 ") == std::string::npos);
   CHECK(text.find("\" keycode=1 char=s blocked_down=1") != std::string::npos);
@@ -364,11 +499,14 @@ int main(int argc, char* argv[]) {
   }
   test_config();
   test_bounce();
+  test_rapid_typing();
   test_repeat_and_boundaries();
   test_reset_and_timestamps();
   test_callback_and_recovery();
+  test_recovery_timer();
   test_queue();
   test_blocked_output();
+  test_logger_wakeup();
   test_diagnostic_expiry();
-  std::cout << "Passed 8 scenario groups (" << checks << " checks); no real keyboard events used.\n";
+  std::cout << "Passed 11 scenario groups (" << checks << " checks); no real keyboard events used.\n";
 }

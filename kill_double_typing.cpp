@@ -3,6 +3,8 @@
 // 2024-10-20 modified by jKey Lu (https://github.com/jkeylu)
 
 #include <ApplicationServices/ApplicationServices.h>
+#include <dispatch/dispatch.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -36,6 +38,7 @@ constexpr const char* key_names[] = {
 };
 constexpr size_t key_count = sizeof(key_names) / sizeof(key_names[0]);
 constexpr uint64_t NS_PER_MS = 1000000;
+constexpr uint64_t DEFAULT_DELAY_NS = 40 * NS_PER_MS;
 constexpr uint64_t NO_TIME = UINT64_MAX;
 
 const char* key_name(CGKeyCode key) {
@@ -59,7 +62,7 @@ std::string timestamp(std::time_t time = std::time(nullptr)) {
 struct Config {
   bool all_keys = false;
   int diagnose_seconds = 0;
-  uint64_t default_ns = 40 * NS_PER_MS;
+  uint64_t default_ns = DEFAULT_DELAY_NS;
   std::array<uint64_t, key_count> overrides;
 
   Config() { overrides.fill(NO_TIME); }
@@ -131,12 +134,12 @@ void print_config(const Config& config) {
 enum class Phase { Unknown, Released, Allowed, Suppressed };
 enum class Reason {
   Press, ReleaseBounce, PressBounce, Repeat, RepeatPromoted,
-  Release, SuppressedRelease, UntrackedRelease, DuplicateRelease
+  Release, SuppressedRelease, UntrackedRelease, DuplicateRelease, StableRepress
 };
 const char* reason_name(Reason reason) {
   static const char* names[] = {
     "press", "release_bounce", "press_bounce", "autorepeat", "autorepeat_promoted_to_down",
-    "release", "suppressed_press_release", "untracked_release", "duplicate_release"
+    "release", "suppressed_press_release", "untracked_release", "duplicate_release", "stable_repress"
   };
   return names[static_cast<unsigned>(reason)];
 }
@@ -156,7 +159,7 @@ struct Decision {
 class Debouncer {
  public:
   Decision process(const KeyEvent& event, uint64_t threshold) {
-    State& state = states_[event.key];
+    State& state = event.key < key_count ? states_[event.key] : extra_states_[event.key];
     Decision result;
     if (state.event != NO_TIME && event.time < state.event) {
       state = State();
@@ -165,12 +168,15 @@ class Debouncer {
     result.since_event = gap(event.time, state.event);
     result.since_down = gap(event.time, state.down);
     result.since_up = gap(event.time, state.up);
+    const bool was_down = state.phase == Phase::Allowed || state.phase == Phase::Suppressed;
     if (!event.down) {
       // Unknown releases pass to clear a key held before startup or a reset.
       result.allow = state.phase == Phase::Allowed || state.phase == Phase::Unknown;
       result.reason = state.phase == Phase::Allowed ? Reason::Release
           : state.phase == Phase::Suppressed ? Reason::SuppressedRelease
           : state.phase == Phase::Unknown ? Reason::UntrackedRelease : Reason::DuplicateRelease;
+      // Noise and autorepeats restart the hold measurement.
+      state.stable_hold = was_down && result.since_down >= threshold;
       state.phase = Phase::Released;
       state.up = event.time;
     } else {
@@ -178,11 +184,15 @@ class Debouncer {
         result.promote = state.phase != Phase::Allowed;
         result.reason = result.promote ? Reason::RepeatPromoted : Reason::Repeat;
         state.phase = Phase::Allowed;
-      } else if ((state.phase == Phase::Allowed || state.phase == Phase::Suppressed)
-                 && result.since_down < threshold) {
+      } else if (was_down && result.since_down < threshold) {
         result.allow = false;
         result.reason = Reason::PressBounce;
         // Preserve Allowed: an extra down must not swallow the real release.
+      } else if (result.since_up < threshold && state.stable_hold &&
+                 result.since_up >= DEFAULT_DELAY_NS && result.since_up >= threshold - threshold / 4) {
+        // After a stable hold, allow a 25% shorter gap but keep the 40 ms floor.
+        result.reason = Reason::StableRepress;
+        state.phase = Phase::Allowed;
       } else if (result.since_up < threshold) {
         result.allow = false;
         result.reason = Reason::ReleaseBounce;
@@ -196,22 +206,28 @@ class Debouncer {
     state.event = event.time;
     return result;
   }
-  void reset() { states_.clear(); }
+  void reset() {
+    states_.fill(State{});
+    extra_states_.clear();
+  }
 
  private:
   struct State {
     Phase phase = Phase::Unknown;
+    bool stable_hold = false;
     uint64_t event = NO_TIME, down = NO_TIME, up = NO_TIME;
   };
   static uint64_t gap(uint64_t now, uint64_t before) {
     return before == NO_TIME ? NO_TIME : now - before;
   }
-  std::unordered_map<CGKeyCode, State> states_;
+  std::array<State, key_count> states_;
+  std::unordered_map<CGKeyCode, State> extra_states_;
 };
 
 enum class LogKind { Key, Recovered, RecoveryFailed, DisabledByUser };
 struct LogRecord {
   LogKind kind = LogKind::Key;
+  unsigned retry_seconds = 0;
   KeyEvent event{};
   Decision decision;
   uint64_t threshold = 0;
@@ -222,6 +238,7 @@ struct LogRecord {
 // a full queue drops logs, never waits for slow disk/terminal output.
 class LogQueue {
  public:
+  static constexpr size_t capacity = 4096;
   bool push(const LogRecord& record) {
     size_t write = write_.load(std::memory_order_relaxed);
     size_t next = (write + 1) % records_.size();
@@ -238,7 +255,7 @@ class LogQueue {
     return true;
   }
  private:
-  std::array<LogRecord, 4097> records_;
+  std::array<LogRecord, capacity + 1> records_;
   alignas(64) std::atomic<size_t> write_{0};
   alignas(64) std::atomic<size_t> read_{0};
 };
@@ -250,10 +267,15 @@ class AsyncLogger {
                        std::chrono::milliseconds summary_interval = std::chrono::minutes(1))
       : output_(output), seconds_(seconds), deadline_(Clock::now() + std::chrono::seconds(seconds)),
         summary_interval_(summary_interval), worker_(&AsyncLogger::run, this) {}
-  ~AsyncLogger() { stop(); }
+  ~AsyncLogger() {
+    stop();
+    dispatch_release(wake_);
+  }
   void stop() {
+    if (!worker_.joinable()) return;
     stopping_.store(true, std::memory_order_release);
-    if (worker_.joinable()) worker_.join();
+    notify();
+    worker_.join();
   }
   bool diagnosing(Clock::time_point now) const { return seconds_ > 0 && now < deadline_; }
   void key(const KeyEvent& event, const Decision& decision, uint64_t threshold) {
@@ -266,9 +288,10 @@ class AsyncLogger {
     record.diagnostic = diagnostic;
     submit(record);
   }
-  void lifecycle(LogKind kind) {
+  void lifecycle(LogKind kind, unsigned retry_seconds = 0) {
     LogRecord record;
     record.kind = kind;
+    record.retry_seconds = retry_seconds;
     submit(record);
   }
   uint64_t dropped_records() const { return dropped_.load(std::memory_order_relaxed); }
@@ -276,13 +299,21 @@ class AsyncLogger {
 
  private:
   struct Counts { uint64_t down = 0, up = 0; };
+  void notify() {
+    // Coalesce bursts, including overflow notices, without locking the producer.
+    if (!pending_.exchange(true, std::memory_order_release)) dispatch_semaphore_signal(wake_);
+  }
   void submit(const LogRecord& record) {
     if (!queue_.push(record)) {
       dropped_.fetch_add(1, std::memory_order_relaxed);
       if (record.diagnostic) dropped_diagnostic_.fetch_add(1, std::memory_order_relaxed);
     }
+    notify();
   }
-  void prefix() { output_ << timestamp() << " - "; }
+  void prefix() {
+    dirty_ = true;
+    output_ << timestamp() << " - ";
+  }
   void interval(const char* name, uint64_t value) {
     output_ << ' ' << name << '=';
     if (value == NO_TIME) output_ << "none";
@@ -291,10 +322,14 @@ class AsyncLogger {
   void consume(const LogRecord& record) {
     if (record.kind != LogKind::Key) {
       prefix();
-      if (record.kind == LogKind::DisabledByUser)
+      if (record.kind == LogKind::DisabledByUser) {
         output_ << "tap_disabled_by_user auto_reenable=0 state_reset=1\n";
-      else
-        output_ << "tap_timeout recovered=" << (record.kind == LogKind::Recovered) << " state_reset=1\n";
+      } else {
+        output_ << "tap_timeout recovered=" << (record.kind == LogKind::Recovered) << " state_reset=1";
+        if (record.retry_seconds) output_ << " retry_seconds=" << record.retry_seconds;
+        else if (record.kind == LogKind::RecoveryFailed) output_ << " exiting=1";
+        output_ << '\n';
+      }
       return;
     }
     if (!record.decision.allow) {
@@ -317,6 +352,11 @@ class AsyncLogger {
   }
   void summary() {
     const std::time_t until = std::time(nullptr);
+    if (counts_.empty()) {
+      summary_since_ = until;
+      return;
+    }
+    dirty_ = true;
     const auto start_time = timestamp(summary_since_);
     const auto end_time = timestamp(until);
     for (const auto& entry : counts_) {
@@ -327,7 +367,7 @@ class AsyncLogger {
               << " blocked_up=" << entry.second.up << '\n';
     }
     counts_.clear();
-    summary_since_ = until; // Advance even when this interval had no blocked keys.
+    summary_since_ = until;
   }
   void run() {
     if (seconds_ > 0) {
@@ -342,7 +382,7 @@ class AsyncLogger {
       // records published by the producer are included in the final drain.
       bool stopping = stopping_.load(std::memory_order_acquire);
       LogRecord record;
-      for (size_t i = 0; i < 4096 && queue_.pop(record); ++i) consume(record);
+      for (size_t i = 0; i < LogQueue::capacity && queue_.pop(record); ++i) consume(record);
       auto now = Clock::now();
       if (!diagnostic_ended && !diagnosing(now)) {
         prefix();
@@ -361,9 +401,17 @@ class AsyncLogger {
         reported_drops = drops;
         reported_diagnostic_drops = diagnostic_drops;
       }
-      output_.flush();
+      if (dirty_) {
+        output_.flush();
+        dirty_ = false;
+      }
       if (stopping) break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      auto until = diagnostic_ended ? next_summary : std::min(next_summary, deadline_);
+      auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(until - Clock::now()).count();
+      if (ns > 0 && dispatch_semaphore_wait(wake_, dispatch_time(DISPATCH_TIME_NOW, ns)) == 0) {
+        // Clear before draining so concurrent submissions signal the next batch.
+        pending_.exchange(false, std::memory_order_acquire);
+      }
     }
   }
 
@@ -372,8 +420,11 @@ class AsyncLogger {
   Clock::time_point deadline_;
   std::chrono::milliseconds summary_interval_;
   LogQueue queue_;
+  dispatch_semaphore_t wake_ = dispatch_semaphore_create(0);
+  std::atomic<bool> pending_{false};
   std::atomic<uint64_t> dropped_{0}, dropped_diagnostic_{0};
   std::atomic<bool> stopping_{false};
+  bool dirty_ = false; // Consumer only.
   std::unordered_map<CGKeyCode, Counts> counts_;  // Only touched by the worker.
   std::time_t summary_since_ = std::time(nullptr); // Shared interval for all keys; worker only.
   std::thread worker_;  // All worker-accessed fields must precede this member.
@@ -384,19 +435,63 @@ struct Runtime {
   CFMachPortRef tap = nullptr;
   Debouncer filter;
   AsyncLogger* logger = nullptr;
+  CFRunLoopTimerRef retry = nullptr;
+  unsigned retries = 0;
+  bool failed = false;
+
+  ~Runtime() { cancel_retry(); }
+  void cancel_retry() {
+    if (retry) {
+      CFRunLoopTimerInvalidate(retry);
+      CFRelease(retry);
+      retry = nullptr;
+    }
+    retries = 0;
+  }
+
+  // Keep at most one retry on the event loop.
+  void recover() {
+    if (retry || failed) return;
+    filter.reset();
+    CGEventTapEnable(tap, true);
+    if (CGEventTapIsEnabled(tap)) {
+      retries = 0;
+      logger->lifecycle(LogKind::Recovered);
+      return;
+    }
+    if (retries < 3) {
+      unsigned delay = 1u << retries++;  // 1, 2, 4 seconds
+      CFRunLoopTimerContext context{0, this, nullptr, nullptr, nullptr};
+      retry = CFRunLoopTimerCreate(nullptr, CFAbsoluteTimeGetCurrent() + delay, 0, 0, 0,
+          [](CFRunLoopTimerRef timer, void* info) {
+            Runtime& runtime = *static_cast<Runtime*>(info);
+            runtime.retry = nullptr;
+            CFRelease(timer);
+            runtime.recover();
+          }, &context);
+      if (retry) {
+        CFRunLoopAddTimer(CFRunLoopGetCurrent(), retry, kCFRunLoopCommonModes);
+        logger->lifecycle(LogKind::RecoveryFailed, delay);
+        return;
+      }
+    }
+    failed = true;
+    logger->lifecycle(LogKind::RecoveryFailed);
+    CFRunLoopStop(CFRunLoopGetCurrent());  // Exit so launchd can restart the service.
+  }
 };
 
 // This callback will be invoked every time there is a keystroke.
 CGEventRef myCGEventCallback(CGEventTapProxy, CGEventType type, CGEventRef event, void *refcon) {
   Runtime& runtime = *static_cast<Runtime*>(refcon);
-  if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+  if (type == kCGEventTapDisabledByTimeout) {
+    runtime.recover();
+    return event;
+  }
+  if (type == kCGEventTapDisabledByUserInput) {
+    runtime.cancel_retry();
     runtime.filter.reset();
-    LogKind kind = LogKind::DisabledByUser;
-    if (type == kCGEventTapDisabledByTimeout) {
-      CGEventTapEnable(runtime.tap, true);
-      kind = CGEventTapIsEnabled(runtime.tap) ? LogKind::Recovered : LogKind::RecoveryFailed;
-    }
-    runtime.logger->lifecycle(kind);
+    runtime.logger->lifecycle(LogKind::DisabledByUser);
     return event;
   }
   if (type != kCGEventKeyDown && type != kCGEventKeyUp) return event;
@@ -443,6 +538,6 @@ int main(int argc, char* argv[]) {
   CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
   CFRelease(source);
   CFRelease(runtime.tap);
-  return 0;
+  return runtime.failed ? 1 : 0;
 }
 #endif

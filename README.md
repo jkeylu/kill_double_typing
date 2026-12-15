@@ -15,6 +15,18 @@ g++ -std=c++11 -O2 -Wall -Wextra -pthread -o kill_double_typing kill_double_typi
 Thresholds are in milliseconds. Input is immediate, and normal key repeat is
 preserved. Higher thresholds may also suppress intentional rapid presses.
 
+For thresholds above 40 ms, a stable hold shortens the required gap between
+release and the next press to 75% of the threshold, with a 40 ms minimum.
+A hold is stable if at least one full threshold elapsed from the last down
+event (including a repeated or blocked down) to release. Short presses keep
+the full gap, including after a blocked release. Thresholds of 40 ms or less
+are unchanged.
+
+For example, with `n:80`, holding `n` for 90 ms and releasing it for 70 ms
+allows the next press immediately. Diagnostics label this decision
+`reason=stable_repress`. A bounce in the same 60–79 ms range can also pass
+after a stable hold.
+
 ## How to run as service
 
 ```sh
@@ -28,6 +40,12 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/kill_double_typing.plist
 
 To upgrade: `bootout`, replace the executable, then `bootstrap`. Preserve your
 plist arguments and run only one instance at a time.
+
+After an event tap timeout, the filter clears key state and tries to re-enable
+the tap immediately. If that fails, it retries after delays of 1, 2 and 4
+seconds. After the last failure it exits with status 1 so the supplied
+`KeepAlive` service can restart it. A user-initiated disable cancels pending
+retries and leaves the tap disabled.
 
 ## Logs and diagnostics
 
