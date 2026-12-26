@@ -12,20 +12,29 @@ g++ -std=c++11 -O2 -Wall -Wextra -pthread -o kill_double_typing kill_double_typi
 ./kill_double_typing --delay-all-keys --default-delay-duration 40 --delay-key b:60 --delay-key g:80 --delay-key j:60 --delay-key n:80 --delay-key x:60
 ```
 
+Select at least one key with `--delay-key` or use `--delay-all-keys`.
+Setting a default delay or a diagnostic duration alone does not select any keys.
+
 Thresholds are in milliseconds. Input is immediate, and normal key repeat is
 preserved. Higher thresholds may also suppress intentional rapid presses.
 
-For thresholds above 40 ms, a stable hold shortens the required gap between
-release and the next press to 75% of the threshold, with a 40 ms minimum.
-A hold is stable if at least one full threshold elapsed from the last down
-event (including a repeated or blocked down) to release. Short presses keep
-the full gap, including after a blocked release. Thresholds of 40 ms or less
-are unchanged.
+Thresholds up to 40 ms always require the full gap between release and the
+next press. For higher thresholds, the minimum gap is 75% of the threshold
+or 40 ms, whichever is greater. Each millisecond held beyond that minimum
+reduces the required gap by one millisecond until it reaches the minimum.
+The hold starts at the last down event, including a repeat or a blocked down.
 
-For example, with `n:80`, holding `n` for 90 ms and releasing it for 70 ms
-allows the next press immediately. Diagnostics label this decision
-`reason=stable_repress`. A bounce in the same 60–79 ms range can also pass
-after a stable hold.
+| Hold with `n:80` | 60 ms or less | 65 ms | 70 ms | 75 ms | 80 ms or more |
+| --- | --- | --- | --- | --- | --- |
+| Required gap | 80 ms | 75 ms | 70 ms | 65 ms | 60 ms |
+
+Every release restarts the gap timer. A duplicate release preserves the
+previous hold, as does a blocked press that starts and ends within the first
+quarter of the threshold after release. For example, after a 90 ms hold
+with `n:80`, a bounce that ends 10 ms after release is blocked. The next
+press can pass 60 ms after the bounce ends. Diagnostics mark presses that
+use the shorter gap as `reason=stable_repress`. A later hardware bounce
+in that same window can also pass.
 
 ## How to run as service
 

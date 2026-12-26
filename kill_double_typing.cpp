@@ -114,6 +114,9 @@ Config parse_config(int argc, const char* const argv[]) {
       config.diagnose_seconds = static_cast<int>(parse_integer(value, 1, INT_MAX));
     }
   }
+  if (!config.all_keys && std::all_of(config.overrides.begin(), config.overrides.end(),
+                                     [](uint64_t ns) { return ns == NO_TIME; }))
+    throw std::invalid_argument("Select keys with --delay-key or --delay-all-keys");
   // Bare keys and nonpositive per-key delays inherit the final default.
   for (auto& ns : config.overrides)
     if (ns == 0) ns = config.default_ns;
@@ -144,9 +147,9 @@ const char* reason_name(Reason reason) {
   return names[static_cast<unsigned>(reason)];
 }
 struct KeyEvent {
+  uint64_t time;
   CGKeyCode key;
   bool down;
-  uint64_t time;
   bool repeat;
 };
 struct Decision {
@@ -161,11 +164,13 @@ class Debouncer {
   Decision process(const KeyEvent& event, uint64_t threshold) {
     State& state = event.key < key_count ? states_[event.key] : extra_states_[event.key];
     Decision result;
-    if (state.event != NO_TIME && event.time < state.event) {
+    const auto last = state.phase == Phase::Released ? state.up : state.down;
+    if (last != NO_TIME && event.time < last) {
       state = State();
       result.clock_reset = true;
+    } else {
+      result.since_event = gap(event.time, last);
     }
-    result.since_event = gap(event.time, state.event);
     result.since_down = gap(event.time, state.down);
     result.since_up = gap(event.time, state.up);
     const bool was_down = state.phase == Phase::Allowed || state.phase == Phase::Suppressed;
@@ -175,8 +180,10 @@ class Debouncer {
       result.reason = state.phase == Phase::Allowed ? Reason::Release
           : state.phase == Phase::Suppressed ? Reason::SuppressedRelease
           : state.phase == Phase::Unknown ? Reason::UntrackedRelease : Reason::DuplicateRelease;
-      // Noise and autorepeats restart the hold measurement.
-      state.stable_hold = was_down && result.since_down >= threshold;
+      // Duplicate ups and brief suppressed down/up pairs restart the gap
+      // without replacing the previous hold. Measure the pair from the last up.
+      const bool brief_bounce = state.phase == Phase::Suppressed && result.since_up <= threshold / 4;
+      if (was_down && !brief_bounce) state.hold = result.since_down;
       state.phase = Phase::Released;
       state.up = event.time;
     } else {
@@ -188,22 +195,16 @@ class Debouncer {
         result.allow = false;
         result.reason = Reason::PressBounce;
         // Preserve Allowed: an extra down must not swallow the real release.
-      } else if (result.since_up < threshold && state.stable_hold &&
-                 result.since_up >= DEFAULT_DELAY_NS && result.since_up >= threshold - threshold / 4) {
-        // After a stable hold, allow a 25% shorter gap but keep the 40 ms floor.
-        result.reason = Reason::StableRepress;
-        state.phase = Phase::Allowed;
       } else if (result.since_up < threshold) {
-        result.allow = false;
-        result.reason = Reason::ReleaseBounce;
-        state.phase = Phase::Suppressed;
+        result.allow = result.since_up >= required_gap(threshold, state.hold);
+        result.reason = result.allow ? Reason::StableRepress : Reason::ReleaseBounce;
+        state.phase = result.allow ? Phase::Allowed : Phase::Suppressed;
       } else {
         state.phase = Phase::Allowed;
       }
       // Rolling window, including dropped downs, prevents long bursts leaking.
       state.down = event.time;
     }
-    state.event = event.time;
     return result;
   }
   void reset() {
@@ -214,9 +215,14 @@ class Debouncer {
  private:
   struct State {
     Phase phase = Phase::Unknown;
-    bool stable_hold = false;
-    uint64_t event = NO_TIME, down = NO_TIME, up = NO_TIME;
+    uint64_t down = NO_TIME, up = NO_TIME, hold = 0;
   };
+  static uint64_t required_gap(uint64_t threshold, uint64_t hold) {
+    const auto floor = std::max(DEFAULT_DELAY_NS, threshold - threshold / 4);
+    if (threshold <= floor || hold <= floor) return threshold;
+    // Each extra unit of hold shortens the gap by one, down to the floor.
+    return threshold - (std::min(hold, threshold) - floor);
+  }
   static uint64_t gap(uint64_t now, uint64_t before) {
     return before == NO_TIME ? NO_TIME : now - before;
   }
@@ -224,14 +230,14 @@ class Debouncer {
   std::unordered_map<CGKeyCode, State> extra_states_;
 };
 
-enum class LogKind { Key, Recovered, RecoveryFailed, DisabledByUser };
+enum class LogKind : uint8_t { Key, Recovered, RecoveryFailed, DisabledByUser };
 struct LogRecord {
   LogKind kind = LogKind::Key;
+  bool diagnostic = false;
   unsigned retry_seconds = 0;
   KeyEvent event{};
   Decision decision;
   uint64_t threshold = 0;
-  bool diagnostic = false;
 };
 
 // One event-loop producer, one logging consumer. Exactly 4096 usable slots;
@@ -498,7 +504,7 @@ CGEventRef myCGEventCallback(CGEventTapProxy, CGEventType type, CGEventRef event
   CGKeyCode keycode = static_cast<CGKeyCode>(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
   uint64_t threshold = runtime.config.threshold(keycode);
   if (threshold == NO_TIME) return event;
-  KeyEvent key{keycode, type == kCGEventKeyDown, CGEventGetTimestamp(event),
+  KeyEvent key{CGEventGetTimestamp(event), keycode, type == kCGEventKeyDown,
               CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0};
   Decision decision = runtime.filter.process(key, threshold);
   if (decision.promote) CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, 0);

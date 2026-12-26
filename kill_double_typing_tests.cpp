@@ -57,7 +57,7 @@ static unsigned checks = 0;
 
 static Decision event(Debouncer& filter, bool down, uint64_t ms,
                       bool repeat = false, CGKeyCode key = 0, uint64_t threshold_ms = 40) {
-  return filter.process(KeyEvent{key, down, ms * 1000000, repeat}, threshold_ms * 1000000);
+  return filter.process(KeyEvent{ms * 1000000, key, down, repeat}, threshold_ms * 1000000);
 }
 
 static void test_bounce() {
@@ -88,21 +88,37 @@ static void test_bounce() {
 
 static void test_rapid_typing() {
   Debouncer filter;
-  for (uint64_t t = 0; t < 4 * 160; t += 160) {
-    auto down = event(filter, true, t, false, 45, 80);
-    CHECK(down.allow && down.reason == (t ? Reason::StableRepress : Reason::Press));
-    CHECK(event(filter, false, t + 90, false, 45, 80).allow);
+  // Keep the same typing cadence on both sides of the old 80 ms cutoff.
+  for (uint64_t hold : {71u, 75u, 79u, 80u, 90u}) {
+    filter.reset();
+    for (uint64_t t = 0; t < 5 * 150; t += 150) {
+      auto down = event(filter, true, t, false, 45, 80);
+      CHECK(down.allow && down.reason == (t ? Reason::StableRepress : Reason::Press));
+      CHECK(event(filter, false, t + hold, false, 45, 80).allow);
+    }
   }
-  // Only stable holds shorten the quiet period. Short bounces keep rolling.
-  for (uint64_t hold : {79u, 80u}) {
-    for (uint64_t gap : {59u, 60u, 79u, 80u}) {
+  // Check the full gap, linear range and floor, including one ns before each boundary.
+  const struct { uint64_t threshold, hold, required; } cases[] = {
+    {30, 90, 30}, {40, 50, 40}, {50, 45, 45}, {50, 90, 40},
+    {60, 45, 60}, {60, 50, 55}, {60, 60, 45},
+    {80, 50, 80}, {80, 60, 80}, {80, 65, 75}, {80, 70, 70},
+    {80, 75, 65}, {80, 79, 61}, {80, 80, 60}, {80, 90, 60}
+  };
+  for (const auto& c : cases) {
+    const auto threshold = c.threshold * NS_PER_MS;
+    const auto required = c.required * NS_PER_MS;
+    const auto up = c.hold * NS_PER_MS;
+    auto key = [&](bool down, uint64_t ns) { return filter.process({ns, 45, down, false}, threshold); };
+    for (uint64_t gap : {required - 1, required, threshold - NS_PER_MS, threshold, threshold + NS_PER_MS}) {
       filter.reset();
-      CHECK(event(filter, true, 0, false, 45, 80).allow);
-      CHECK(event(filter, false, hold, false, 45, 80).allow);
-      bool expected = gap >= (hold >= 80 ? 60 : 80);
-      CHECK(event(filter, true, hold + gap, false, 45, 80).allow == expected);
-      CHECK(event(filter, false, hold + gap + 5, false, 45, 80).allow == expected);
-      CHECK(!event(filter, true, hold + gap + 75, false, 45, 80).allow);
+      CHECK(key(true, 0).allow);
+      CHECK(key(false, up).allow);
+      const auto next = key(true, up + gap);
+      CHECK(next.allow == (gap >= required));
+      CHECK(next.reason == (gap < required ? Reason::ReleaseBounce :
+                            gap < threshold ? Reason::StableRepress : Reason::Press));
+      CHECK(key(false, up + gap + 5 * NS_PER_MS).allow == next.allow);
+      CHECK(!key(true, up + gap + 5 * NS_PER_MS + threshold - 1).allow);
     }
   }
   filter.reset();
@@ -122,6 +138,33 @@ static void test_rapid_typing() {
   CHECK(event(filter, true, 240, false, 0, 50).allow);
 }
 
+static void test_release_noise() {
+  // Noise times are relative to the first release. NO_TIME means a duplicate up.
+  const struct { uint64_t threshold, hold, down, up, required; } cases[] = {
+    {80, 90, NO_TIME, 1, 60}, {80, 70, NO_TIME, 1, 70},
+    {80, 50, 5, 10, 80}, {80, 70, 5, 10, 70}, {80, 90, 5, 10, 60},
+    {80, 90, 5, 20, 60}, {80, 90, 5, 21, 80},
+    {60, 50, 5, 15, 55}, {60, 50, 5, 16, 60}
+  };
+  for (const auto& c : cases) {
+    for (uint64_t gap : {c.required - 1, c.required, c.required + 10}) {
+      Debouncer filter;
+      auto key = [&](bool down, uint64_t ms) { return event(filter, down, ms, false, 45, c.threshold); };
+      CHECK(key(true, 0).allow);
+      CHECK(key(false, c.hold).allow);
+      if (c.down != NO_TIME) CHECK(!key(true, c.hold + c.down).allow);
+      const auto noise = key(false, c.hold + c.up);
+      CHECK(!noise.allow);
+      CHECK(noise.reason == (c.down == NO_TIME ? Reason::DuplicateRelease : Reason::SuppressedRelease));
+      const auto t = c.hold + c.up + gap;
+      const auto next = key(true, t);
+      CHECK(next.since_event == gap * NS_PER_MS && next.since_up == next.since_event);
+      CHECK(next.allow == (gap >= c.required));
+      CHECK(key(false, t + 50).allow == next.allow);
+    }
+  }
+}
+
 static void test_repeat_and_boundaries() {
   Debouncer filter;
   CHECK(event(filter, true, 0).allow);
@@ -138,14 +181,6 @@ static void test_repeat_and_boundaries() {
   filter.reset();
   CHECK(event(filter, true, 700, true).promote); // Already held at startup.
 
-  for (uint64_t threshold : {40u, 60u, 80u}) {
-    for (uint64_t gap : {threshold - 1, threshold, threshold + 1}) {
-      filter.reset();
-      CHECK(event(filter, true, 0, false, 45, threshold).allow);
-      CHECK(event(filter, false, 50, false, 45, threshold).allow);
-      CHECK(event(filter, true, 50 + gap, false, 45, threshold).allow == (gap >= threshold));
-    }
-  }
   filter.reset();
   CHECK(event(filter, true, 0, false, 0, 0).allow);
   CHECK(event(filter, false, 0, false, 0, 0).allow);
@@ -375,7 +410,7 @@ static void test_blocked_output() {
   CHECK(buffer.wait_until_blocked());
   Debouncer filter;
   for (uint64_t i = 0; i < 5000; ++i) {
-    KeyEvent key{0, true, i * 1000000, false};
+    KeyEvent key{i * 1000000, 0, true, false};
     auto decision = filter.process(key, 40000000);
     CHECK(decision.allow == (i == 0));
     logger.key(key, decision, 40000000);
@@ -429,7 +464,7 @@ static void test_logger_wakeup() {
   AsyncLogger logger(output, 0, std::chrono::milliseconds(50));
   Debouncer filter;
   event(filter, true, 0);
-  logger.key({0, true, NS_PER_MS, false}, event(filter, true, 1), 40 * NS_PER_MS);
+  logger.key({NS_PER_MS, 0, true, false}, event(filter, true, 1), 40 * NS_PER_MS);
   CHECK(buffer.wait_for("char=a blocked_down=1")); // Summary fires without further submissions.
 }
 
@@ -440,7 +475,7 @@ static void test_diagnostic_expiry() {
   CHECK(logger.diagnosing(AsyncLogger::Clock::now()));
   CHECK(!logger.diagnosing(AsyncLogger::Clock::now() + std::chrono::seconds(2)));
   Debouncer filter;
-  KeyEvent key{1, true, 0, false};
+  KeyEvent key{0, 1, true, false};
   logger.key(key, filter.process(key, 40000000), 40000000);
   CHECK(buffer.wait_for("diagnostic_ended filtering_continues=1"));
   CHECK(!logger.diagnosing(AsyncLogger::Clock::now()));
@@ -480,6 +515,9 @@ static void test_config() {
       return true;
     }
   };
+  CHECK(rejected({"test", "--diagnose-seconds", "120"}));
+  CHECK(rejected({"test", "--default-delay-duration", "80"}));
+  CHECK(parse({"test", "--delay-key", "n", "--diagnose-seconds", "120"}).threshold(45) == DEFAULT_DELAY_NS);
   CHECK(rejected({"test", "--delay-key", "missing"}));
   CHECK(rejected({"test", "--delay-key", "n:80ms"}));
   CHECK(rejected({"test", "--default-delay-duration", "18446744073710"}));
@@ -500,6 +538,7 @@ int main(int argc, char* argv[]) {
   test_config();
   test_bounce();
   test_rapid_typing();
+  test_release_noise();
   test_repeat_and_boundaries();
   test_reset_and_timestamps();
   test_callback_and_recovery();
@@ -508,5 +547,5 @@ int main(int argc, char* argv[]) {
   test_blocked_output();
   test_logger_wakeup();
   test_diagnostic_expiry();
-  std::cout << "Passed 11 scenario groups (" << checks << " checks); no real keyboard events used.\n";
+  std::cout << "Passed 12 scenario groups (" << checks << " checks); no real keyboard events used.\n";
 }
